@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>Geofence Tool with Upload & Colors</title>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.css"/>
+<script src="https://cdn.jsdelivr.net/npm/leaflet@1.9.4/dist/leaflet.js"></script>
+<!-- Excel parsing library -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+
+<style>
+  body { margin:0; padding:0; display:flex; font-family: Arial, sans-serif; }
+  #map { height:100vh; width:70%; }
+  #side { width:30%; background:#f5f5f5; padding:10px; box-sizing:border-box; overflow-y:auto; }
+  h3, h4 { margin:8px 0; }
+  #controls input, #controls select { width:100%; padding:6px; margin-bottom:8px; box-sizing:border-box; }
+  button {
+    padding:8px 12px; width:100%; background:#007bff; color:white;
+    border:none; cursor:pointer; border-radius:4px; margin-bottom:8px;
+  }
+  button:hover { background:#0056b3; }
+  .geofence-item {
+    background:white; padding:8px; margin-bottom:8px;
+    border:1px solid #ccc; border-radius:6px;
+  }
+  .geofence-item input {
+    width:100%; margin-top:4px; padding:4px; box-sizing:border-box;
+  }
+  .btn-delete { background:#d9534f !important; }
+  .btn-small { width:48%; display:inline-block; margin-top:6px; }
+  #file-upload {
+    margin-top:4px;
+    margin-bottom:8px;
+  }
+  .section {
+    margin-bottom:14px;
+    border-bottom:1px solid #ddd;
+    padding-bottom:10px;
+  }
+</style>
+</head>
+
+<body>
+
+<div id="side">
+  <div class="section">
+    <h3>Add Geofences Manually</h3>
+    <div id="controls">
+      <input id="address" placeholder="Enter address or location">
+      <input id="label" placeholder="Enter label (optional)">
+      <input id="radius" type="number" min="0.1" value="5" step="0.5" placeholder="Radius in km">
+      <input id="color" type="color" value="#007bff">
+      <button onclick="addGeofence()">Add Geofence</button>
+    </div>
+  </div>
+
+  <div class="section">
+    <h4>Upload Geofences (CSV/Excel)</h4>
+    <input type="file" id="file-upload" accept=".csv, .xls, .xlsx" onchange="loadFromUpload(event)">
+    <small>Prepare an Excel (.xls/.xlsx) or CSV file with columns: <em>lat</em>, <em>lon</em>, <em>radiusKm</em>, optional <em>label</em> and optional <em>color</em> (hex code like #ff0000). Uploading will clear existing geofences and populate from the file.</small>
+  </div>
+
+  <div class="section">
+    <h4>Geofence List</h4>
+    <div id="geofence-list"></div>
+  </div>
+
+  <div class="section">
+    <h4>Download Geofences as JSON</h4>
+    <button onclick="downloadGeofences()">Download JSON</button>
+  </div>
+
+</div>
+
+<div id="map"></div>
+
+<script>
+// ---- Map Setup ----
+var map = L.map('map').setView([20.5937, 78.9629], 5);
+L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+  maxZoom: 19,
+  attribution: '© OpenStreetMap contributors'
+}).addTo(map);
+
+// ---- Geofence Storage ----
+var geofenceID = 0;
+var geofences = {}; // id -> {lat, lon, label, radiusKm, color, circle, marker}
+
+// ---- Add Geofence via Address Search ----
+function addGeofence() {
+  var address = document.getElementById("address").value;
+  var label = document.getElementById("label").value.trim();
+  var radiusKm = parseFloat(document.getElementById("radius").value);
+  var color = document.getElementById("color").value;
+  if (!address.trim()) {
+    alert("Enter a valid location!");
+    return;
+  }
+  if (isNaN(radiusKm) || radiusKm <= 0) {
+    alert("Enter a valid radius in km!");
+    return;
+  }
+  fetch("https://nominatim.openstreetmap.org/search?format=json&q=" + encodeURIComponent(address))
+    .then(res => res.json())
+    .then(data => {
+      if (!data.length) {
+        alert("Location not found!");
+        return;
+      }
+      var lat = parseFloat(data[0].lat);
+      var lon = parseFloat(data[0].lon);
+      if (!label) label = address;
+      createGeofence(lat, lon, label, radiusKm, color, true);
+    })
+    .catch(err => {
+      console.error(err);
+      alert("Error while searching address.");
+    });
+}
+
+// ---- Create geofence object + UI + map elements ----
+function createGeofence(lat, lon, label, radiusKm, color, adjustView) {
+  var id = geofenceID++;
+  var circle = L.circle([lat, lon], {
+    radius: radiusKm * 1000,
+    color: color || '#007bff',
+    fillOpacity: 0.3
+  }).addTo(map);
+  var marker = L.marker([lat, lon]).addTo(map);
+  circle.bindPopup(label + "<br>" + radiusKm + " km");
+  marker.bindPopup(label);
+  geofences[id] = {
+    lat: lat,
+    lon: lon,
+    label: label,
+    radiusKm: radiusKm,
+    color: color || '#007bff',
+    circle: circle,
+    marker: marker
+  };
+  addToList(id, label, radiusKm, geofences[id].color);
+  if (adjustView) {
+    map.setView([lat, lon], 12);
+  }
+}
+
+// ---- Add list UI entry ----
+function addToList(id, label, radiusKm, color) {
+  var list = document.getElementById("geofence-list");
+  var div = document.createElement("div");
+  div.className = "geofence-item";
+  div.id = "item-" + id;
+  div.innerHTML = ''
+    + '<strong>ID: ' + id + '</strong><br>'
+    + '<label>Label:</label>'
+    + '<input id="label-' + id + '" value="' + label.replace(/"/g, '&quot;') + '">' 
+    + '<label>Radius (km):</label>'
+    + '<input id="radius-' + id + '" type="number" min="0.1" step="0.1" value="' + radiusKm + '">' 
+    + '<label>Color:</label>'
+    + '<input id="color-' + id + '" type="color" value="' + color + '">' 
+    + '<button class="btn-small" onclick="updateGeofence(' + id + ')">Update</button>'
+    + '<button class="btn-small btn-delete" onclick="deleteGeofence(' + id + ')">Delete</button>';
+  list.appendChild(div);
+}
+
+// ---- Update geofence ----
+function updateGeofence(id) {
+  var obj = geofences[id];
+  if (!obj) return;
+  var newLabel = document.getElementById("label-" + id).value.trim();
+  var newRadiusKm = parseFloat(document.getElementById("radius-" + id).value);
+  var newColor = document.getElementById("color-" + id).value;
+  if (!newLabel) newLabel = obj.label;
+  if (isNaN(newRadiusKm) || newRadiusKm <= 0) {
+    alert("Enter valid radius!");
+    return;
+  }
+  obj.label = newLabel;
+  obj.radiusKm = newRadiusKm;
+  obj.color = newColor || obj.color;
+  obj.circle.setRadius(newRadiusKm * 1000);
+  obj.circle.setStyle({ color: obj.color });
+  obj.marker.bindPopup(newLabel);
+  obj.circle.bindPopup(newLabel + "<br>" + newRadiusKm + " km");
+}
+
+// ---- Delete geofence ----
+function deleteGeofence(id) {
+  var obj = geofences[id];
+  if (!obj) return;
+  obj.circle.remove();
+  obj.marker.remove();
+  delete geofences[id];
+  var div = document.getElementById("item-" + id);
+  if (div) div.remove();
+}
+
+// ---- Download geofences as JSON ----
+function downloadGeofences() {
+  var arr = [];
+  for (var id in geofences) {
+    var g = geofences[id];
+    arr.push({
+      lat: g.lat,
+      lon: g.lon,
+      label: g.label,
+      radiusKm: g.radiusKm,
+      color: g.color
+    });
+  }
+  if (arr.length === 0) {
+    alert("No geofences to download!");
+    return;
+  }
+  var blob = new Blob([JSON.stringify(arr, null, 2)], {type:'application/json'});
+  var url = URL.createObjectURL(blob);
+  var a = document.createElement('a');
+  a.href = url;
+  a.download = 'geofences.json';
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+}
+
+// ---- Upload/Parse Excel or CSV file ----
+function loadFromUpload(event) {
+  var file = event.target.files[0];
+  if (!file) return;
+  var ext = file.name.split('.').pop().toLowerCase();
+  if (ext === 'csv') {
+    parseCSV(file);
+  } else if (ext === 'xls' || ext === 'xlsx') {
+    parseExcel(file);
+  } else {
+    alert('Unsupported file type. Use .csv or .xls/.xlsx.');
+  }
+}
+
+// ---- Parse CSV file ----
+function parseCSV(file) {
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      var text = e.target.result;
+      var rows = text.trim().split(/\r?\n/);
+      if (rows.length === 0) throw new Error('empty file');
+      var headers = rows[0].split(/,\s*/).map(h => h.trim().toLowerCase());
+      var latIdx = headers.indexOf('lat');
+      var lonIdx = headers.indexOf('lon');
+      var radiusIdx = headers.indexOf('radiuskm');
+      var labelIdx = headers.indexOf('label');
+      var colorIdx = headers.indexOf('color');
+      if (latIdx === -1 || lonIdx === -1 || radiusIdx === -1) {
+        alert('CSV must have headers: lat, lon, radiusKm, optional label, optional color');
+        return;
+      }
+      var arr = [];
+      for (var i = 1; i < rows.length; i++) {
+        var cols = rows[i].split(/,\s*/);
+        if (cols.length < Math.max(latIdx, lonIdx, radiusIdx) + 1) continue;
+        var lat = parseFloat(cols[latIdx]);
+        var lon = parseFloat(cols[lonIdx]);
+        var radiusKm = parseFloat(cols[radiusIdx]);
+        var label = labelIdx !== -1 ? cols[labelIdx] : '';
+        var color = colorIdx !== -1 ? cols[colorIdx] : '';
+        if (!isNaN(lat) && !isNaN(lon) && !isNaN(radiusKm)) {
+          arr.push({lat: lat, lon: lon, radiusKm: radiusKm, label: label, color: color});
+        }
+      }
+      if (arr.length === 0) {
+        alert('No valid rows found');
+        return;
+      }
+      loadGeofencesArray(arr);
+    } catch (err) {
+      console.error(err);
+      alert('Failed to parse CSV file.');
+    }
+  };
+  reader.readAsText(file);
+}
+
+// ---- Parse Excel file ----
+function parseExcel(file) {
+  var reader = new FileReader();
+  reader.onload = function(e) {
+    try {
+      var data = new Uint8Array(e.target.result);
+      var workbook = XLSX.read(data, {type:'array'});
+      var firstSheet = workbook.SheetNames[0];
+      var sheet = workbook.Sheets[firstSheet];
+      var json = XLSX.utils.sheet_to_json(sheet, {header:1});
+      if (json.length === 0) throw new Error('empty sheet');
+      var headers = json[0].map(h => String(h).trim().toLowerCase());
+      var latIdx = headers.indexOf('lat');
+      var lonIdx = headers.indexOf('lon');
+      var radiusIdx = headers.indexOf('radiuskm');
+      var labelIdx = headers.indexOf('label');
+      var colorIdx = headers.indexOf('color');
+      if (latIdx === -1 || lonIdx === -1 || radiusIdx === -1) {
+        alert('Excel sheet must have columns: lat, lon, radiusKm, optional label, optional color');
+        return;
+      }
+      var arr = [];
+      for (var i = 1; i < json.length; i++) {
+        var row = json[i];
+        var lat = parseFloat(row[latIdx]);
+        var lon = parseFloat(row[lonIdx]);
+        var radiusKm = parseFloat(row[radiusIdx]);
+        var label = labelIdx !== -1 ? row[labelIdx] : '';
+        var color = colorIdx !== -1 ? row[colorIdx] : '';
+        if (!isNaN(lat) && !isNaN(lon) && !isNaN(radiusKm)) {
+          arr.push({lat: lat, lon: lon, radiusKm: radiusKm, label: label, color: color});
+        }
+      }
+      if (arr.length === 0) {
+        alert('No valid rows found');
+        return;
+      }
+      loadGeofencesArray(arr);
+    } catch (err) {
+      console.error(err);
+      alert('Failed to parse Excel file.');
+    }
+  };
+  reader.readAsArrayBuffer(file);
+}
+
+// ---- Generic load geofences array (clears existing) ----
+function loadGeofencesArray(arr) {
+  // remove existing geofences
+  for (var id in geofences) {
+    geofences[id].circle.remove();
+    geofences[id].marker.remove();
+    var div = document.getElementById('item-' + id);
+    if (div) div.remove();
+  }
+  geofences = {};
+  geofenceID = 0;
+  var bounds = [];
+  arr.forEach(function(g) {
+    var lat = g.lat;
+    var lon = g.lon;
+    var label = g.label || 'Geofence';
+    var radiusKm = g.radiusKm || 1;
+    var color = g.color && g.color.length ? g.color : '#007bff';
+    createGeofence(lat, lon, label, radiusKm, color, false);
+    bounds.push([lat, lon]);
+  });
+  if (bounds.length > 0) {
+    map.fitBounds(bounds);
+  }
+}
+</script>
+
+</body>
+</html>
